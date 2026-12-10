@@ -10,6 +10,8 @@ import {
 import { inspectUrls, type InspectUrlOptions } from './urlIntel.ts';
 import { buildCombinedVerdict } from './verdict.ts';
 import {
+  clearProviderCooldown,
+  hasLocalProviderCooldown,
   isProviderInCooldown,
   setProviderCooldown,
   type RedisStoreOptions,
@@ -17,7 +19,8 @@ import {
 import { logServerEvent } from './security.ts';
 
 const GEMINI_RATE_LIMIT_COOLDOWN_SECONDS = 60;
-const GEMINI_OUTAGE_COOLDOWN_SECONDS = 30;
+const GEMINI_OVERLOAD_COOLDOWN_SECONDS = 20;
+const GEMINI_TRANSIENT_COOLDOWN_SECONDS = 15;
 
 export interface PipelineDependencies {
   geminiCaller?: GeminiCallerFn;
@@ -43,13 +46,34 @@ function mergeScamDna(modelDna: ScamDnaItem[], localDna: ScamDnaItem[]): ScamDna
 
 function isFallbackEligibleGeminiError(err: unknown): err is GeminiProviderError {
   if (!(err instanceof GeminiProviderError)) return false;
-  // Configuration/credential errors must surface cleanly (HTTP 503), never silently masked
+  // Configuration, authentication, invalid-model, and bad-request errors must surface cleanly
+  // (HTTP 503/502) and must never be silently masked or trigger global cooldowns.
   return (
     err.code === 'GEMINI_RATE_LIMITED' ||
+    err.code === 'GEMINI_OVERLOADED' ||
     err.code === 'GEMINI_TIMEOUT' ||
+    err.code === 'GEMINI_NETWORK_ERROR' ||
     err.code === 'GEMINI_PROVIDER_ERROR' ||
     err.code === 'GEMINI_INVALID_OUTPUT'
   );
+}
+
+function getCooldownSecondsForGeminiError(code: GeminiProviderError['code']): number {
+  switch (code) {
+    case 'GEMINI_RATE_LIMITED':
+      return GEMINI_RATE_LIMIT_COOLDOWN_SECONDS;
+    case 'GEMINI_OVERLOADED':
+      return GEMINI_OVERLOAD_COOLDOWN_SECONDS;
+    case 'GEMINI_TIMEOUT':
+    case 'GEMINI_NETWORK_ERROR':
+    case 'GEMINI_PROVIDER_ERROR':
+      return GEMINI_TRANSIENT_COOLDOWN_SECONDS;
+    // Per-request malformed/schema output should fall back for this message only,
+    // without blocking unrelated users behind a global provider cooldown.
+    case 'GEMINI_INVALID_OUTPUT':
+    default:
+      return 0;
+  }
 }
 
 export async function runHybridAnalysisPipeline(
@@ -60,6 +84,7 @@ export async function runHybridAnalysisPipeline(
   const deterministic = runDeterministicAnalysis(input.sender, input.message);
 
   // Stage 3 starts immediately in parallel with Stage 2 (Gemini primary AI)
+  // and is completely independent of Gemini cooldown state.
   const urlPromise = input.verifyUrls
     ? inspectUrls(deterministic.extractedUrls, {
         ...deps.urlOptions,
@@ -71,7 +96,7 @@ export async function runHybridAnalysisPipeline(
         skipLiveLookups: true,
       });
 
-  // Stage 2: Gemini primary AI analysis with transparent local-only graceful fallback on quota/timeout
+  // Stage 2: Gemini primary AI analysis with transparent local-only graceful fallback on quota/overload/timeout
   let modelResult: SanitizedModelAnalysis | null = null;
   let fallbackNotice: string | undefined;
 
@@ -81,8 +106,11 @@ export async function runHybridAnalysisPipeline(
 
   if (geminiCooldown.active) {
     fallbackNotice =
-      'AI analysis is temporarily cooling down after a recent provider quota or timeout event. Showing deterministic local Scam DNA, TRAI sender, and URL intelligence checks only.';
-    logServerEvent('info', 'gemini_fallback_cooldown_active', { reason: geminiCooldown.reason });
+      'AI analysis is temporarily cooling down after a recent provider quota or availability event. Showing deterministic local Scam DNA, TRAI sender, and URL intelligence checks only.';
+    logServerEvent('info', 'gemini_fallback_cooldown_active', {
+      reason: geminiCooldown.reason,
+      remainingSeconds: geminiCooldown.remainingSeconds ?? null,
+    });
   } else {
     try {
       modelResult = await analyzeWithGemini(input.sender, input.message, {
@@ -91,20 +119,29 @@ export async function runHybridAnalysisPipeline(
         maxRetries: deps.geminiMaxRetries,
         baseBackoffMs: deps.geminiBaseBackoffMs,
       });
+      if (hasLocalProviderCooldown('gemini')) {
+        await clearProviderCooldown('gemini', deps.redisOptions);
+      }
     } catch (err) {
       if (!deps.disableGeminiFallback && isFallbackEligibleGeminiError(err)) {
-        const cooldownSec =
-          err.code === 'GEMINI_RATE_LIMITED'
-            ? GEMINI_RATE_LIMIT_COOLDOWN_SECONDS
-            : GEMINI_OUTAGE_COOLDOWN_SECONDS;
-        await setProviderCooldown('gemini', cooldownSec, err.code, deps.redisOptions);
+        const cooldownSec = getCooldownSecondsForGeminiError(err.code);
+        if (cooldownSec > 0) {
+          await setProviderCooldown('gemini', cooldownSec, err.code, deps.redisOptions);
+        }
 
         fallbackNotice =
           err.code === 'GEMINI_RATE_LIMITED'
             ? 'Gemini AI temporarily reached its rate or quota limit. Showing transparent local Scam DNA, TRAI sender, and URL intelligence results instead.'
-            : 'Gemini AI timed out or was temporarily unavailable. Showing transparent local Scam DNA, TRAI sender, and URL intelligence results instead.';
+            : err.code === 'GEMINI_OVERLOADED'
+              ? 'Gemini AI is temporarily experiencing high demand. Showing transparent local Scam DNA, TRAI sender, and URL intelligence results instead.'
+              : 'Gemini AI timed out or was temporarily unavailable. Showing transparent local Scam DNA, TRAI sender, and URL intelligence results instead.';
 
-        logServerEvent('warn', 'gemini_transparent_local_fallback', { code: err.code });
+        logServerEvent('warn', 'gemini_transparent_local_fallback', {
+          code: err.code,
+          upstreamStatus: err.upstreamStatus ?? null,
+          providerStatus: err.providerStatus ?? null,
+          cooldownSeconds: cooldownSec,
+        });
       } else {
         throw err;
       }

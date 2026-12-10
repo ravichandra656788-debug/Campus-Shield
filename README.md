@@ -93,7 +93,7 @@ Configure server secrets only in `.env` locally or in **Vercel Project Settings 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Yes (for live AI) | Google Gemini API key for server-side SMS analysis |
-| `GEMINI_MODEL` | Optional | Gemini model override (defaults to `gemini-3.1-flash-lite`) |
+| `GEMINI_MODEL` | Optional | Gemini model override (defaults to `gemini-3.5-flash-lite`) |
 | `GOOGLE_SAFE_BROWSING_API_KEY` | Recommended | Enables Google Safe Browsing v4 URL reputation checks |
 | `VIRUSTOTAL_API_KEY` | Optional | Enables optional VirusTotal v3 URL reputation checks |
 | `UPSTASH_REDIS_REST_URL` | Recommended | Upstash Redis REST endpoint for distributed rate limiting & URL cache |
@@ -112,11 +112,12 @@ Configure server secrets only in `.env` locally or in **Vercel Project Settings 
 
 ## Automated Verification
 
-The test suite (`npm test`) covers **54 automated tests across 15 suites**, validating:
+The test suite (`npm test`) covers **63 automated tests across 18 suites**, validating:
 
 - Local Indian demo presets, safe phrase highlighting, sticky-header scroll offsets, and public website URL QR resolution
 - Deterministic heuristics, Indian TRAI sender header parsing, and deduplicated risk scoring
 - SSRF blocking, malformed URL `400 INVALID_URL` validation, and hybrid analysis pipeline contracts
+- Gemini error classification, retry-storm prevention, cooldown expiration/persistence recovery, and URL verification independence
 - Upstash Redis rate limiting, URL caching, TTL recovery (`rawTtl === -1`), and fail-safe outage fallback
 - Vercel proxy-header trust, production HTTPS origin enforcement, Express/API security headers, correlation IDs, and pre-Gemini PAN/email PII masking
 

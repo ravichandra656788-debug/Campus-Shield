@@ -308,11 +308,11 @@ describe('Integration Architecture: Caching, Coalescing, Local Engines & Gracefu
     );
   });
 
-  it('defaults Gemini model to fast gemini-3.1-flash-lite and distinguishes external cancellation from CLIENT_TIMEOUT', async () => {
+  it('defaults Gemini model to fast gemini-3.5-flash-lite and distinguishes external cancellation from CLIENT_TIMEOUT', async () => {
     const prevModel = process.env.GEMINI_MODEL;
     delete process.env.GEMINI_MODEL;
     try {
-      assert.equal(resolveConfiguredGeminiModel(), 'gemini-3.1-flash-lite');
+      assert.equal(resolveConfiguredGeminiModel(), 'gemini-3.5-flash-lite');
     } finally {
       if (prevModel === undefined) delete process.env.GEMINI_MODEL;
       else process.env.GEMINI_MODEL = prevModel;

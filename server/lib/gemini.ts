@@ -9,7 +9,7 @@ import {
 import { GeminiModelOutputSchema, type GeminiModelOutput } from '../../shared/schemas.ts';
 import { logServerEvent } from './security.ts';
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const ALLOWED_MODEL_NAME_REGEX = /^gemini-[a-z0-9.-]{2,64}$/i;
 const DEPRECATED_MODELS = new Set([
   'gemini-1.5-flash',
@@ -20,28 +20,39 @@ const DEPRECATED_MODELS = new Set([
   'gemini-2.0-flash-thinking',
 ]);
 
+export type GeminiErrorCode =
+  | 'GEMINI_NOT_CONFIGURED'
+  | 'GEMINI_AUTH_ERROR'
+  | 'GEMINI_INVALID_MODEL'
+  | 'GEMINI_BAD_REQUEST'
+  | 'GEMINI_TIMEOUT'
+  | 'GEMINI_RATE_LIMITED'
+  | 'GEMINI_OVERLOADED'
+  | 'GEMINI_NETWORK_ERROR'
+  | 'GEMINI_INVALID_OUTPUT'
+  | 'GEMINI_PROVIDER_ERROR';
+
 export class GeminiProviderError extends Error {
-  readonly code:
-    | 'GEMINI_NOT_CONFIGURED'
-    | 'GEMINI_INVALID_MODEL'
-    | 'GEMINI_TIMEOUT'
-    | 'GEMINI_RATE_LIMITED'
-    | 'GEMINI_INVALID_OUTPUT'
-    | 'GEMINI_PROVIDER_ERROR';
+  readonly code: GeminiErrorCode;
   readonly httpStatus: number;
   readonly retryable: boolean;
+  readonly upstreamStatus?: number;
+  readonly providerStatus?: string;
 
   constructor(
-    code: GeminiProviderError['code'],
+    code: GeminiErrorCode,
     message: string,
     httpStatus: number,
     retryable: boolean,
+    details?: { upstreamStatus?: number; providerStatus?: string },
   ) {
     super(message);
     this.name = 'GeminiProviderError';
     this.code = code;
     this.httpStatus = httpStatus;
     this.retryable = retryable;
+    this.upstreamStatus = details?.upstreamStatus;
+    this.providerStatus = details?.providerStatus;
   }
 }
 
@@ -279,6 +290,263 @@ const RESPONSE_SCHEMA = {
   ],
 };
 
+export interface ExtractedGeminiErrorDetails {
+  httpStatus?: number;
+  providerStatus?: string;
+  errorName: string;
+  errorCode?: string;
+  sanitizedMessage: string;
+}
+
+function sanitizeProviderMessage(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|token)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+/**
+ * Safely extracts structured provider metadata from @google/genai ApiError or network errors
+ * without exposing API keys, SMS contents, or stack traces.
+ */
+export function extractGeminiErrorDetails(err: unknown): ExtractedGeminiErrorDetails {
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    name?: unknown;
+    message?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    cause?: { code?: unknown; name?: unknown; message?: unknown };
+  };
+
+  const errorName =
+    typeof errObj.name === 'string' && errObj.name.trim()
+      ? errObj.name.trim()
+      : err instanceof Error
+        ? err.name
+        : 'UnknownError';
+
+  const rawMessage =
+    typeof errObj.message === 'string'
+      ? errObj.message
+      : err instanceof Error
+        ? err.message
+        : String(err);
+
+  let httpStatus: number | undefined;
+  if (typeof errObj.status === 'number' && Number.isFinite(errObj.status)) {
+    httpStatus = errObj.status;
+  } else if (typeof errObj.statusCode === 'number' && Number.isFinite(errObj.statusCode)) {
+    httpStatus = errObj.statusCode;
+  }
+
+  let providerStatus: string | undefined;
+  let extractedMessage = rawMessage;
+
+  const trimmed = rawMessage.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { code?: unknown; status?: unknown; message?: unknown };
+      };
+      if (parsed?.error && typeof parsed.error === 'object') {
+        if (httpStatus === undefined && typeof parsed.error.code === 'number') {
+          httpStatus = parsed.error.code;
+        }
+        if (typeof parsed.error.status === 'string' && parsed.error.status.trim()) {
+          providerStatus = parsed.error.status.trim();
+        }
+        if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+          extractedMessage = parsed.error.message;
+        }
+      }
+    } catch {
+      // Keep rawMessage fallback
+    }
+  }
+
+  const rawCode =
+    typeof errObj.code === 'string'
+      ? errObj.code
+      : typeof errObj.cause?.code === 'string'
+        ? errObj.cause.code
+        : undefined;
+
+  return {
+    httpStatus,
+    providerStatus,
+    errorName,
+    errorCode: rawCode,
+    sanitizedMessage: sanitizeProviderMessage(extractedMessage),
+  };
+}
+
+export function classifyGeminiProviderError(
+  err: unknown,
+  timedOut: boolean,
+): { error: GeminiProviderError; details: ExtractedGeminiErrorDetails } {
+  if (err instanceof GeminiProviderError) {
+    return {
+      error: err,
+      details: {
+        httpStatus: err.upstreamStatus ?? err.httpStatus,
+        providerStatus: err.providerStatus,
+        errorName: err.name,
+        errorCode: err.code,
+        sanitizedMessage: sanitizeProviderMessage(err.message),
+      },
+    };
+  }
+
+  const details = extractGeminiErrorDetails(err);
+  const lower = `${details.sanitizedMessage} ${details.providerStatus ?? ''} ${details.errorCode ?? ''}`.toLowerCase();
+  const status = details.httpStatus;
+
+  if (
+    timedOut ||
+    status === 504 ||
+    details.errorName === 'AbortError' ||
+    details.errorName === 'TimeoutError' ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('aborted') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      details,
+      error: new GeminiProviderError(
+        'GEMINI_TIMEOUT',
+        'Analysis request timed out while waiting for the AI provider. Please retry.',
+        504,
+        true,
+        { upstreamStatus: status ?? 504, providerStatus: details.providerStatus ?? 'DEADLINE_EXCEEDED' },
+      ),
+    };
+  }
+
+  if (
+    status === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit')
+  ) {
+    return {
+      details,
+      error: new GeminiProviderError(
+        'GEMINI_RATE_LIMITED',
+        'AI analysis quota is temporarily exhausted. Please wait a moment and retry.',
+        429,
+        true,
+        { upstreamStatus: status ?? 429, providerStatus: details.providerStatus ?? 'RESOURCE_EXHAUSTED' },
+      ),
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('permission_denied') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key')
+  ) {
+    return {
+      details,
+      error: new GeminiProviderError(
+        'GEMINI_AUTH_ERROR',
+        'Server AI credentials were rejected by the provider. Please verify server configuration.',
+        503,
+        false,
+        { upstreamStatus: status ?? 403, providerStatus: details.providerStatus ?? 'PERMISSION_DENIED' },
+      ),
+    };
+  }
+
+  if (
+    status === 404 ||
+    lower.includes('not_found') ||
+    lower.includes('is not found') ||
+    lower.includes('no longer available') ||
+    lower.includes('not supported for generatecontent')
+  ) {
+    return {
+      details,
+      error: new GeminiProviderError(
+        'GEMINI_INVALID_MODEL',
+        'Configured AI model was rejected or unavailable from the provider.',
+        503,
+        false,
+        { upstreamStatus: status ?? 404, providerStatus: details.providerStatus ?? 'NOT_FOUND' },
+      ),
+    };
+  }
+
+  if (status === 400 || lower.includes('invalid_argument')) {
+    return {
+      details,
+      error: new GeminiProviderError(
+        'GEMINI_BAD_REQUEST',
+        'AI provider rejected the analysis request format.',
+        502,
+        false,
+        { upstreamStatus: 400, providerStatus: details.providerStatus ?? 'INVALID_ARGUMENT' },
+      ),
+    };
+  }
+
+  if (
+    status === 503 ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('high demand')
+  ) {
+    return {
+      details,
+      error: new GeminiProviderError(
+        'GEMINI_OVERLOADED',
+        'AI model is temporarily experiencing high demand. Showing deterministic checks until capacity recovers.',
+        503,
+        true,
+        { upstreamStatus: status ?? 503, providerStatus: details.providerStatus ?? 'UNAVAILABLE' },
+      ),
+    };
+  }
+
+  if (
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset') ||
+    lower.includes('enotfound') ||
+    lower.includes('econnrefused') ||
+    lower.includes('etimedout') ||
+    lower.includes('network')
+  ) {
+    return {
+      details,
+      error: new GeminiProviderError(
+        'GEMINI_NETWORK_ERROR',
+        'Unable to reach the AI provider due to a temporary network error.',
+        502,
+        true,
+        { upstreamStatus: status, providerStatus: details.errorCode ?? 'NETWORK_ERROR' },
+      ),
+    };
+  }
+
+  return {
+    details,
+    error: new GeminiProviderError(
+      'GEMINI_PROVIDER_ERROR',
+      'AI analysis service is temporarily unavailable. Please try again shortly.',
+      502,
+      true,
+      { upstreamStatus: status, providerStatus: details.providerStatus },
+    ),
+  };
+}
+
 async function callGeminiSdk(params: {
   model: string;
   systemInstruction: string;
@@ -298,6 +566,7 @@ async function callGeminiSdk(params: {
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: params.timeoutMs,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -325,62 +594,21 @@ async function callGeminiSdk(params: {
 
     return (response.text ?? '').trim();
   } catch (err) {
-    if (err instanceof GeminiProviderError) {
-      throw err;
-    }
+    const { error: classified, details } = classifyGeminiProviderError(err, timedOut);
 
-    if (
-      timedOut ||
-      (err instanceof Error && (err.name === 'AbortError' || err.message.toLowerCase().includes('abort')))
-    ) {
-      throw new GeminiProviderError(
-        'GEMINI_TIMEOUT',
-        'Analysis request timed out while waiting for the AI provider. Please retry.',
-        504,
-        true,
-      );
-    }
+    logServerEvent('warn', 'gemini_provider_call_failed', {
+      model: params.model,
+      code: classified.code,
+      httpStatus: details.httpStatus ?? null,
+      providerStatus: details.providerStatus ?? null,
+      errorName: details.errorName,
+      errorCode: details.errorCode ?? null,
+      providerDetail: details.sanitizedMessage,
+    });
 
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const lower = rawMsg.toLowerCase();
-
-    if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
-      throw new GeminiProviderError(
-        'GEMINI_RATE_LIMITED',
-        'AI analysis quota is temporarily exhausted. Please wait a moment and retry.',
-        429,
-        true,
-      );
-    }
-
-    if (lower.includes('404') || lower.includes('not_found') || lower.includes('not supported')) {
-      throw new GeminiProviderError(
-        'GEMINI_INVALID_MODEL',
-        'Configured AI model was rejected or unavailable from the provider.',
-        503,
-        false,
-      );
-    }
-
-    if (lower.includes('403') || lower.includes('permission_denied') || lower.includes('api_key_invalid')) {
-      throw new GeminiProviderError(
-        'GEMINI_NOT_CONFIGURED',
-        'Server AI credentials were rejected by the provider. Please verify server configuration.',
-        503,
-        false,
-      );
-    }
-
-    throw new GeminiProviderError(
-      'GEMINI_PROVIDER_ERROR',
-      'AI analysis service is temporarily unavailable. Please try again shortly.',
-      502,
-      true,
-    );
+    throw classified;
   } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-    }
+    clearTimeout(timeoutHandle);
   }
 }
 
@@ -444,18 +672,21 @@ export async function analyzeWithGemini(
       return sanitizeAndValidateModelJson(rawOutput, message);
     } catch (err) {
       lastError = err;
-      const isRetryable =
+      // Avoid retry storms on quota exhaustion (429) and schema validation errors
+      const isRetryableInLoop =
         err instanceof GeminiProviderError &&
         err.retryable &&
         err.code !== 'GEMINI_INVALID_OUTPUT' &&
+        err.code !== 'GEMINI_RATE_LIMITED' &&
         attempt < maxRetries;
 
-      if (!isRetryable) {
+      if (!isRetryableInLoop) {
         throw err;
       }
 
       const delayMs = baseBackoffMs * Math.pow(2, attempt);
       logServerEvent('warn', 'gemini_retry_attempt', {
+        model,
         attempt: attempt + 1,
         code: err.code,
         delayMs,

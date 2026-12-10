@@ -13,8 +13,10 @@ import {
   validatePublicHttpUrl,
 } from './ssrf.ts';
 import {
+  clearProviderCooldown,
   coalesceInFlight,
   getCachedJson,
+  hasLocalProviderCooldown,
   isProviderInCooldown,
   setCachedJson,
   setProviderCooldown,
@@ -405,7 +407,11 @@ async function querySafeBrowsing(
       detail:
         'No known threat match in Google Safe Browsing at check time (does not guarantee safety).',
     };
-  } catch {
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    logServerEvent('warn', 'safe_browsing_network_error', {
+      reason: isTimeout ? 'timeout' : 'network_error',
+    });
     return {
       status: 'unavailable',
       provider: 'Google Safe Browsing',
@@ -500,7 +506,11 @@ async function queryVirusTotal(
       provider: 'VirusTotal',
       detail: 'No known threat match in VirusTotal cache at check time (does not guarantee safety).',
     };
-  } catch {
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    logServerEvent('warn', 'virustotal_network_error', {
+      reason: isTimeout ? 'timeout' : 'network_error',
+    });
     return {
       status: 'unavailable',
       provider: 'VirusTotal',
@@ -579,6 +589,9 @@ export async function defaultReputationLookup(
       if (!sbCooldown.active) {
         const sbResult = await querySafeBrowsing(sanitizedForProvider, safeBrowsingKey, fetchFn);
         if (sbResult.status === 'malicious' || sbResult.status === 'clean') {
+          if (hasLocalProviderCooldown('safe_browsing')) {
+            await clearProviderCooldown('safe_browsing', redisOptions);
+          }
           finalResult = { ...sbResult, fromCache: false };
           safeBrowsingResolved = true;
         } else {
@@ -603,6 +616,9 @@ export async function defaultReputationLookup(
       if (!vtCooldown.active) {
         const vtResult = await queryVirusTotal(sanitizedForProvider, virusTotalKey, fetchFn);
         if (vtResult.status === 'malicious' || vtResult.status === 'clean') {
+          if (hasLocalProviderCooldown('virustotal')) {
+            await clearProviderCooldown('virustotal', redisOptions);
+          }
           finalResult = { ...vtResult, fromCache: false };
         } else {
           if (vtResult.rateLimited) {

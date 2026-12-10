@@ -373,15 +373,97 @@ export async function setCachedJson(
   return backend;
 }
 
+function providerCooldownKey(provider: ProviderId): string {
+  return `csa:cooldown:${provider}`;
+}
+
+export function hasLocalProviderCooldown(provider: ProviderId): boolean {
+  return memoryCache.has(providerCooldownKey(provider));
+}
+
+export async function clearProviderCooldown(
+  provider: ProviderId,
+  options: RedisStoreOptions = {},
+): Promise<void> {
+  const key = providerCooldownKey(provider);
+  memoryCache.delete(key);
+  await runUpstashPipeline([['DEL', key]], options);
+}
+
 export async function isProviderInCooldown(
   provider: ProviderId,
   options: RedisStoreOptions = {},
-): Promise<{ active: boolean; reason?: string }> {
-  const cached = await getCachedJson<{ reason: string }>(`csa:cooldown:${provider}`, options);
-  if (cached.hit) {
-    return { active: true, reason: cached.value.reason };
+): Promise<{ active: boolean; reason?: string; remainingSeconds?: number }> {
+  const key = providerCooldownKey(provider);
+  const nowMs = Date.now();
+
+  const local = memoryCache.get(key);
+  if (local) {
+    if (local.expiresAtMs > nowMs) {
+      try {
+        const parsed = JSON.parse(local.value) as { reason?: string };
+        return {
+          active: true,
+          reason: parsed.reason,
+          remainingSeconds: Math.max(1, Math.ceil((local.expiresAtMs - nowMs) / 1000)),
+        };
+      } catch {
+        memoryCache.delete(key);
+      }
+    } else {
+      memoryCache.delete(key);
+    }
   }
-  return { active: false };
+
+  const pipeline = await runUpstashPipeline(
+    [
+      ['GET', key],
+      ['PTTL', key],
+    ],
+    options,
+  );
+  if (!pipeline || pipeline[0]?.error) {
+    return { active: false };
+  }
+
+  const raw = pipeline[0]?.result;
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return { active: false };
+  }
+
+  const pttlMs = Number(pipeline[1]?.result);
+  if (pttlMs === -1) {
+    // A cooldown key without an expiry must never permanently block future requests.
+    await clearProviderCooldown(provider, options);
+    logServerEvent('warn', 'provider_cooldown_persistent_key_cleared', { provider });
+    return { active: false };
+  }
+
+  if (!Number.isFinite(pttlMs) || pttlMs <= 0) {
+    memoryCache.delete(key);
+    return { active: false };
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as { reason?: string };
+    const l1TtlMs = Math.min(MAX_L1_REDIS_WARM_MS, pttlMs);
+    if (l1TtlMs > 250) {
+      pruneExpiredMemoryEntries();
+      memoryCache.set(key, {
+        value: raw,
+        expiresAtMs: nowMs + l1TtlMs,
+        origin: 'upstash_redis',
+      });
+    }
+    return {
+      active: true,
+      reason: parsed.reason,
+      remainingSeconds: Math.max(1, Math.ceil(pttlMs / 1000)),
+    };
+  } catch {
+    await clearProviderCooldown(provider, options);
+    return { active: false };
+  }
 }
 
 export async function setProviderCooldown(
@@ -390,16 +472,26 @@ export async function setProviderCooldown(
   reason: string,
   options: RedisStoreOptions = {},
 ): Promise<void> {
-  await setCachedJson(
-    `csa:cooldown:${provider}`,
-    { reason, setAt: new Date().toISOString() },
-    ttlSeconds,
-    options,
-  );
+  const safeTtl = Math.max(1, Math.floor(ttlSeconds));
+  const key = providerCooldownKey(provider);
+  const serialized = JSON.stringify({ reason, setAt: new Date().toISOString() });
+
+  const pipeline = await runUpstashPipeline([['SET', key, serialized, 'EX', safeTtl]], options);
+  const backend: 'upstash_redis' | 'memory_fallback' =
+    pipeline && !pipeline[0]?.error ? 'upstash_redis' : 'memory_fallback';
+
+  pruneExpiredMemoryEntries();
+  memoryCache.set(key, {
+    value: serialized,
+    expiresAtMs: Date.now() + safeTtl * 1000,
+    origin: backend,
+  });
+
   logServerEvent('warn', 'provider_cooldown_activated', {
     provider,
-    ttlSeconds,
+    ttlSeconds: safeTtl,
     reason,
+    backend,
   });
 }
 
